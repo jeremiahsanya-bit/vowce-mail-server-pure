@@ -3,6 +3,15 @@ const admin = require('firebase-admin');
 const fetch = require('node-fetch');
 const crypto = require('crypto');
 
+const {
+  S3Client,
+  PutObjectCommand,
+  HeadObjectCommand,
+  DeleteObjectCommand,
+} = require('@aws-sdk/client-s3');
+
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+
 // Initialize Firebase Admin
 admin.initializeApp({
   credential: admin.credential.cert(
@@ -701,6 +710,407 @@ app.post('/generate-codes', async (req, res) => {
     return res.status(401).json({ error: 'Unauthorized or server error.' });
   }
 });
+
+ 
+// ============================================================
+// 7. CLOUDFLARE R2 MEDIA UPLOADS
+// ============================================================
+
+// Allowed storage folders
+const R2_ALLOWED_FOLDERS = new Set([
+  'moments',
+  'profiles',
+  'chat',
+  'products',
+  'business',
+  'attachments',
+]);
+
+const MIB = 1024 * 1024;
+const R2_UPLOAD_URL_TTL_SECONDS = 300;
+
+// Allowed MIME types and maximum upload sizes
+const R2_MEDIA_TYPES = {
+  'image/jpeg': { extension: 'jpg', maxBytes: 25 * MIB },
+  'image/png': { extension: 'png', maxBytes: 25 * MIB },
+  'image/webp': { extension: 'webp', maxBytes: 25 * MIB },
+  'image/gif': { extension: 'gif', maxBytes: 25 * MIB },
+  'image/heic': { extension: 'heic', maxBytes: 25 * MIB },
+  'image/heif': { extension: 'heif', maxBytes: 25 * MIB },
+
+  'video/mp4': { extension: 'mp4', maxBytes: 500 * MIB },
+  'video/quicktime': { extension: 'mov', maxBytes: 500 * MIB },
+  'video/webm': { extension: 'webm', maxBytes: 500 * MIB },
+
+  'audio/mpeg': { extension: 'mp3', maxBytes: 50 * MIB },
+  'audio/mp4': { extension: 'm4a', maxBytes: 50 * MIB },
+  'audio/aac': { extension: 'aac', maxBytes: 50 * MIB },
+
+  'application/pdf': { extension: 'pdf', maxBytes: 25 * MIB },
+};
+
+// R2 environment configuration
+const r2AccountId = process.env.R2_ACCOUNT_ID;
+const r2BucketName = process.env.R2_BUCKET_NAME;
+
+const r2Endpoint =
+  process.env.R2_ENDPOINT ||
+  (r2AccountId
+    ? `https://${r2AccountId}.r2.cloudflarestorage.com`
+    : null);
+
+const r2Region = process.env.R2_REGION || 'auto';
+
+// Initialize R2 only when credentials are available.
+// This allows existing email and recovery endpoints
+// to continue running if R2 is not configured.
+const r2Client =
+  r2AccountId &&
+  r2BucketName &&
+  r2Endpoint &&
+  process.env.R2_ACCESS_KEY_ID &&
+  process.env.R2_SECRET_ACCESS_KEY
+    ? new S3Client({
+        region: r2Region,
+        endpoint: r2Endpoint,
+        forcePathStyle: true,
+        credentials: {
+          accessKeyId: process.env.R2_ACCESS_KEY_ID,
+          secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+        },
+      })
+    : null;
+
+
+// Check R2 configuration
+function requireR2(res) {
+  if (!r2Client) {
+    res.status(503).json({
+      error: 'Media storage is not configured on the server.',
+    });
+
+    return false;
+  }
+
+  return true;
+}
+
+
+// Verify Firebase authentication
+async function verifyFirebaseBearerToken(req, res) {
+  const authorization = req.headers.authorization || '';
+
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+
+  if (!match) {
+    res.status(401).json({
+      error: 'Missing Firebase ID token.',
+    });
+
+    return null;
+  }
+
+  try {
+    return await admin.auth().verifyIdToken(match[1]);
+  } catch (err) {
+    console.warn(
+      'Invalid Firebase ID token:',
+      err.code || err.message
+    );
+
+    res.status(401).json({
+      error: 'Invalid or expired Firebase ID token.',
+    });
+
+    return null;
+  }
+}
+
+
+// Validate object key ownership
+function isValidMediaKeyForUser(key, uid) {
+  if (
+    typeof key !== 'string' ||
+    !key ||
+    key.length > 1024
+  ) {
+    return false;
+  }
+
+  const parts = key.split('/');
+
+  return (
+    parts.length === 3 &&
+    parts[0] === uid &&
+    R2_ALLOWED_FOLDERS.has(parts[1]) &&
+    parts[2].length > 0 &&
+    !parts[2].includes('..')
+  );
+}
+
+
+// Generate public delivery URL if configured
+function getPublicMediaUrl(key) {
+  const base = (
+    process.env.R2_PUBLIC_BASE_URL || ''
+  ).trim().replace(/\/+$/, '');
+
+  if (!base) return null;
+
+  const encodedKey = key
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
+
+  return `${base}/${encodedKey}`;
+}
+
+
+// ============================================================
+// 7A. GENERATE R2 UPLOAD URL
+// POST /media/upload-url
+// ============================================================
+
+app.post('/media/upload-url', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+
+    if (!decoded) return;
+
+    const {
+      folder,
+      fileName,
+      contentType,
+      sizeBytes,
+    } = req.body || {};
+
+    // Validate folder
+    if (
+      typeof folder !== 'string' ||
+      !R2_ALLOWED_FOLDERS.has(folder)
+    ) {
+      return res.status(400).json({
+        error: 'Invalid media folder.',
+      });
+    }
+
+    // Validate filename
+    if (
+      typeof fileName !== 'string' ||
+      !fileName.trim() ||
+      fileName.length > 255
+    ) {
+      return res.status(400).json({
+        error: 'A valid fileName is required.',
+      });
+    }
+
+    // Validate content type
+    if (
+      typeof contentType !== 'string' ||
+      !R2_MEDIA_TYPES[contentType]
+    ) {
+      return res.status(400).json({
+        error: 'Unsupported media content type.',
+      });
+    }
+
+    const mediaType = R2_MEDIA_TYPES[contentType];
+
+    // Validate file size
+    if (
+      !Number.isSafeInteger(sizeBytes) ||
+      sizeBytes <= 0
+    ) {
+      return res.status(400).json({
+        error: 'sizeBytes must be a positive integer.',
+      });
+    }
+
+    if (sizeBytes > mediaType.maxBytes) {
+      return res.status(413).json({
+        error: 'File exceeds the maximum allowed size.',
+        maxBytes: mediaType.maxBytes,
+      });
+    }
+
+    const uid = decoded.uid;
+
+    // Generate a unique server-side object key
+    const key =
+      `${uid}/${folder}/${crypto.randomUUID()}.${mediaType.extension}`;
+
+    // Prepare R2 upload command
+    const command = new PutObjectCommand({
+      Bucket: r2BucketName,
+      Key: key,
+      ContentType: contentType,
+
+      Metadata: {
+        owneruid: uid,
+        folder: folder,
+      },
+    });
+
+    // Generate temporary signed URL
+    const uploadUrl = await getSignedUrl(
+      r2Client,
+      command,
+      {
+        expiresIn: R2_UPLOAD_URL_TTL_SECONDS,
+      }
+    );
+
+    return res.status(200).json({
+      uploadUrl,
+      key,
+      contentType,
+
+      // Flutter must send these exact headers
+      uploadHeaders: {
+        'Content-Type': contentType,
+        'x-amz-meta-owneruid': uid,
+        'x-amz-meta-folder': folder,
+      },
+
+      expiresIn: R2_UPLOAD_URL_TTL_SECONDS,
+      maxBytes: mediaType.maxBytes,
+    });
+
+  } catch (err) {
+    console.error(
+      '❌ /media/upload-url error:',
+      err
+    );
+
+    return res.status(500).json({
+      error: 'Could not create media upload URL.',
+    });
+  }
+});
+
+
+// ============================================================
+// 7B. VERIFY COMPLETED R2 UPLOAD
+// POST /media/complete
+// ============================================================
+
+app.post('/media/complete', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+
+    if (!decoded) return;
+
+    const { key } = req.body || {};
+
+    const uid = decoded.uid;
+
+    // Verify that this object belongs to the authenticated user
+    if (!isValidMediaKeyForUser(key, uid)) {
+      return res.status(400).json({
+        error: 'Invalid media object key.',
+      });
+    }
+
+    const parts = key.split('/');
+    const folder = parts[1];
+
+    // Read uploaded object metadata from R2
+    let head;
+
+    try {
+      head = await r2Client.send(
+        new HeadObjectCommand({
+          Bucket: r2BucketName,
+          Key: key,
+        })
+      );
+
+    } catch (err) {
+      if (
+        err.name === 'NotFound' ||
+        err.$metadata?.httpStatusCode === 404
+      ) {
+        return res.status(404).json({
+          error: 'Uploaded media was not found.',
+        });
+      }
+
+      throw err;
+    }
+
+    const metadata = head.Metadata || {};
+
+    const contentType = head.ContentType || '';
+
+    const mediaType = R2_MEDIA_TYPES[contentType];
+
+    const sizeBytes = Number(head.ContentLength || 0);
+
+    // Verify ownership
+    if (
+      metadata.owneruid !== uid ||
+      metadata.folder !== folder
+    ) {
+      return res.status(403).json({
+        error: 'Media ownership verification failed.',
+      });
+    }
+
+    // Reject unsupported or empty objects
+    if (!mediaType || sizeBytes <= 0) {
+      await r2Client.send(
+        new DeleteObjectCommand({
+          Bucket: r2BucketName,
+          Key: key,
+        })
+      );
+
+      return res.status(400).json({
+        error: 'Unsupported media type or empty file. Object deleted.',
+      });
+    }
+
+    // Verify actual uploaded size
+    if (sizeBytes > mediaType.maxBytes) {
+      await r2Client.send(
+        new DeleteObjectCommand({
+          Bucket: r2BucketName,
+          Key: key,
+        })
+      );
+
+      return res.status(413).json({
+        error: 'Uploaded file exceeded the allowed size and was deleted.',
+        maxBytes: mediaType.maxBytes,
+      });
+    }
+
+    // Return verified upload information
+    return res.status(200).json({
+      success: true,
+      key,
+      contentType,
+      sizeBytes,
+      url: getPublicMediaUrl(key),
+    });
+
+  } catch (err) {
+    console.error(
+      '❌ /media/complete error:',
+      err
+    );
+
+    return res.status(500).json({
+      error: 'Could not verify uploaded media.',
+    });
+  }
+});
+   
 
 // ============================================================
 // START SERVER
