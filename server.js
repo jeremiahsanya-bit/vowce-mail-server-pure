@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const {
   S3Client,
   PutObjectCommand,
+  GetObjectCommand,
   HeadObjectCommand,
   DeleteObjectCommand,
 } = require('@aws-sdk/client-s3');
@@ -1111,6 +1112,191 @@ app.post('/media/complete', async (req, res) => {
   }
 });
    
+// ============================================================
+// PRIVATE R2 MOMENT VIEW — AUTHENTICATED AND AUTHORIZED
+// ============================================================
+
+app.post('/media/moment-view-url', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    // 1. Authenticate the viewer.
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded) return;
+
+    const viewerUid = decoded.uid;
+    const { momentId } = req.body || {};
+
+    if (typeof momentId !== 'string' || !momentId.trim()) {
+      return res.status(400).json({
+        error: 'A valid momentId is required.',
+      });
+    }
+
+    // 2. Load the actual Moment document.
+    const momentRef = admin.firestore()
+      .collection('moments')
+      .doc(momentId);
+
+    const momentSnapshot = await momentRef.get();
+
+    if (!momentSnapshot.exists) {
+      return res.status(404).json({
+        error: 'Moment not found.',
+      });
+    }
+
+    const moment = momentSnapshot.data() || {};
+    const creatorUid = moment.userId;
+
+    if (!creatorUid || moment.isReshared === true) {
+      return res.status(403).json({
+        error: 'This Moment cannot be viewed.',
+      });
+    }
+
+    // 3. Reject expired Moments.
+    const expiryValue = moment.expiresAt;
+    const expiresAt = expiryValue &&
+      typeof expiryValue.toDate === 'function'
+        ? expiryValue.toDate()
+        : expiryValue
+          ? new Date(expiryValue)
+          : null;
+
+    if (
+      moment.isExpired === true ||
+      !expiresAt ||
+      Number.isNaN(expiresAt.getTime()) ||
+      expiresAt.getTime() <= Date.now()
+    ) {
+      return res.status(403).json({
+        error: 'This Moment has expired.',
+      });
+    }
+
+    // 4. Authorize the viewer using the Moment's visibility.
+    let canView = viewerUid === creatorUid;
+
+    if (!canView) {
+      const visibility = moment.visibility || 'public';
+
+      switch (visibility) {
+        case 'public':
+          canView = true;
+          break;
+
+        case 'followers': {
+          const followerDoc = await admin.firestore()
+            .collection('users')
+            .doc(creatorUid)
+            .collection('followers')
+            .doc(viewerUid)
+            .get();
+
+          canView = followerDoc.exists;
+          break;
+        }
+
+        case 'specific_followers': {
+          const targetIds = Array.isArray(moment.targetFollowerIds)
+            ? moment.targetFollowerIds.map(String)
+            : [];
+
+          canView = targetIds.includes(viewerUid);
+          break;
+        }
+
+        // Match the current Home Feed's backwards-compatible
+        // behavior for other visibility values.
+        default:
+          canView = true;
+          break;
+      }
+    }
+
+    if (!canView) {
+      return res.status(403).json({
+        error: 'You are not allowed to view this Moment.',
+      });
+    }
+
+    // 5. Get the R2 object key.
+    const mediaKey =
+      moment.mediaKey ||
+      (Array.isArray(moment.mediaKeys) ? moment.mediaKeys[0] : null);
+
+    if (
+      typeof mediaKey !== 'string' ||
+      !mediaKey ||
+      mediaKey.length > 1024
+    ) {
+      return res.status(404).json({
+        error: 'This Moment has no private R2 media.',
+      });
+    }
+
+    // Only allow the creator's own Moments folder.
+    const keyParts = mediaKey.split('/');
+
+    if (
+      keyParts.length !== 3 ||
+      keyParts[0] !== creatorUid ||
+      keyParts[1] !== 'moments' ||
+      !keyParts[2] ||
+      keyParts[2].includes('..')
+    ) {
+      return res.status(403).json({
+        error: 'Invalid Moment media key.',
+      });
+    }
+
+    // 6. Verify that the object exists and belongs to its creator.
+    const head = await r2Client.send(
+      new HeadObjectCommand({
+        Bucket: r2BucketName,
+        Key: mediaKey,
+      })
+    );
+
+    const metadata = head.Metadata || {};
+
+    if (
+      metadata.owneruid !== creatorUid ||
+      metadata.folder !== 'moments'
+    ) {
+      return res.status(403).json({
+        error: 'Moment media ownership verification failed.',
+      });
+    }
+
+    // 7. Generate a short-lived private viewing URL.
+    const viewUrl = await getSignedUrl(
+      r2Client,
+      new GetObjectCommand({
+        Bucket: r2BucketName,
+        Key: mediaKey,
+      }),
+      {
+        expiresIn: 300,
+      }
+    );
+
+    return res.status(200).json({
+      success: true,
+      viewUrl,
+      contentType: head.ContentType || '',
+      expiresIn: 300,
+    });
+
+  } catch (err) {
+    console.error('❌ /media/moment-view-url error:', err);
+
+    return res.status(500).json({
+      error: 'Could not generate the private Moment viewing URL.',
+    });
+  }
+});
 
 // ============================================================
 // START SERVER
