@@ -1282,12 +1282,80 @@ app.post('/media/moment-view-url', async (req, res) => {
       }
     );
 
-    return res.status(200).json({
-      success: true,
-      viewUrl,
-      contentType: head.ContentType || '',
-      expiresIn: 300,
+// ============================================================
+// OPTIONAL PRIVATE MOMENT AUDIO
+// Only sign audio after the existing viewer authorization.
+// ============================================================
+
+let audioViewUrl = null;
+let audioContentType = null;
+
+const audioKey = moment.audioKey;
+
+if (typeof audioKey === 'string' && audioKey.trim()) {
+  const audioParts = audioKey.split('/');
+
+  if (
+    audioParts.length !== 3 ||
+    audioParts[0] !== creatorUid ||
+    audioParts[1] !== 'moments' ||
+    !audioParts[2] ||
+    audioParts[2].includes('..')
+  ) {
+    return res.status(403).json({
+      error: 'Invalid Moment audio key.',
     });
+  }
+
+  const audioHead = await r2Client.send(
+    new HeadObjectCommand({
+      Bucket: r2BucketName,
+      Key: audioKey,
+    })
+  );
+
+  const audioMetadata = audioHead.Metadata || {};
+  audioContentType = audioHead.ContentType || '';
+
+  const allowedAudioTypes = new Set([
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/aac',
+]);
+
+const audioSize = Number(audioHead.ContentLength || 0);
+
+if (
+  audioMetadata.owneruid !== creatorUid ||
+  audioMetadata.folder !== 'moments' ||
+  !allowedAudioTypes.has(audioContentType) ||
+  audioSize <= 0 ||
+  audioSize > 50 * MIB
+) {
+  return res.status(403).json({
+    error: 'Moment audio validation failed.',
+  });
+}
+
+  audioViewUrl = await getSignedUrl(
+    r2Client,
+    new GetObjectCommand({
+      Bucket: r2BucketName,
+      Key: audioKey,
+    }),
+    {
+      expiresIn: 300,
+    }
+  );
+}
+   return res.status(200).json({
+  success: true,
+  viewUrl,
+  contentType: head.ContentType || '',
+  audioViewUrl,
+  audioContentType,
+  expiresIn: 300,
+});
 
   } catch (err) {
     console.error('❌ /media/moment-view-url error:', err);
