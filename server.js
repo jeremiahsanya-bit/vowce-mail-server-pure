@@ -9,6 +9,11 @@ const {
   GetObjectCommand,
   HeadObjectCommand,
   DeleteObjectCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
+  ListPartsCommand,
 } = require('@aws-sdk/client-s3');
 
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
@@ -728,7 +733,12 @@ const R2_ALLOWED_FOLDERS = new Set([
 ]);
 
 const MIB = 1024 * 1024;
-const R2_UPLOAD_URL_TTL_SECONDS = 300;
+
+const R2_UPLOAD_URL_TTL_SECONDS = 900;
+const R2_MULTIPART_THRESHOLD_BYTES = 50 * MIB;
+const R2_MULTIPART_PART_SIZE_BYTES = 16 * MIB;
+const R2_MULTIPART_URL_TTL_SECONDS = 900;
+const R2_MAX_MULTIPART_PARTS = 10000;
 
 // Allowed MIME types and maximum upload sizes
 const R2_MEDIA_TYPES = {
@@ -1092,13 +1102,12 @@ app.post('/media/complete', async (req, res) => {
     }
 
     // Return verified upload information
-    return res.status(200).json({
-      success: true,
-      key,
-      contentType,
-      sizeBytes,
-      url: getPublicMediaUrl(key),
-    });
+   return res.status(200).json({
+  success: true,
+  key,
+  contentType,
+  sizeBytes,
+});
 
   } catch (err) {
     console.error(
@@ -1112,6 +1121,402 @@ app.post('/media/complete', async (req, res) => {
   }
 });
    
+
+// ============================================================
+// 7C. R2 MULTIPART UPLOADS FOR LARGE MEDIA
+// Files >= 50 MiB are uploaded directly to R2 in parts.
+// ============================================================
+
+function normalizeEtag(value) {
+  return String(value || '').trim().replace(/^"|"$/g, '');
+}
+
+async function verifyMultipartSession(key, uploadId) {
+  return await r2Client.send(
+    new ListPartsCommand({
+      Bucket: r2BucketName,
+      Key: key,
+      UploadId: uploadId,
+      MaxParts: 1000,
+    })
+  );
+}
+
+// CREATE MULTIPART UPLOAD
+// POST /media/multipart/create
+app.post('/media/multipart/create', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded) return;
+
+    const { folder, fileName, contentType, sizeBytes } = req.body || {};
+
+    if (typeof folder !== 'string' || !R2_ALLOWED_FOLDERS.has(folder)) {
+      return res.status(400).json({ error: 'Invalid media folder.' });
+    }
+
+    if (
+      typeof fileName !== 'string' ||
+      !fileName.trim() ||
+      fileName.length > 255
+    ) {
+      return res.status(400).json({ error: 'A valid fileName is required.' });
+    }
+
+    if (typeof contentType !== 'string' || !R2_MEDIA_TYPES[contentType]) {
+      return res.status(400).json({ error: 'Unsupported media content type.' });
+    }
+
+    if (
+      !Number.isSafeInteger(sizeBytes) ||
+      sizeBytes < R2_MULTIPART_THRESHOLD_BYTES
+    ) {
+      return res.status(400).json({
+        error: 'Multipart upload is only available for files of at least 50 MiB.',
+        thresholdBytes: R2_MULTIPART_THRESHOLD_BYTES,
+      });
+    }
+
+    const mediaType = R2_MEDIA_TYPES[contentType];
+
+    if (sizeBytes > mediaType.maxBytes) {
+      return res.status(413).json({
+        error: 'File exceeds the maximum allowed size.',
+        maxBytes: mediaType.maxBytes,
+      });
+    }
+
+    const uid = decoded.uid;
+
+    const key =
+      `${uid}/${folder}/${crypto.randomUUID()}.${mediaType.extension}`;
+
+    const created = await r2Client.send(
+      new CreateMultipartUploadCommand({
+        Bucket: r2BucketName,
+        Key: key,
+        ContentType: contentType,
+        Metadata: {
+          owneruid: uid,
+          folder,
+        },
+      })
+    );
+
+    if (!created.UploadId) {
+      throw new Error('R2 did not return a multipart upload ID.');
+    }
+
+    return res.status(200).json({
+      success: true,
+      key,
+      uploadId: created.UploadId,
+      contentType,
+      partSizeBytes: R2_MULTIPART_PART_SIZE_BYTES,
+      partCount: Math.ceil(sizeBytes / R2_MULTIPART_PART_SIZE_BYTES),
+      expiresIn: R2_MULTIPART_URL_TTL_SECONDS,
+      maxBytes: mediaType.maxBytes,
+    });
+
+  } catch (err) {
+    console.error('❌ /media/multipart/create error:', err);
+    return res.status(500).json({
+      error: 'Could not create multipart upload.',
+    });
+  }
+});
+
+
+// GENERATE SIGNED URL FOR EACH PART
+// POST /media/multipart/part-url
+app.post('/media/multipart/part-url', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded) return;
+
+    const { key, uploadId, partNumber } = req.body || {};
+
+    if (!isValidMediaKeyForUser(key, decoded.uid)) {
+      return res.status(400).json({ error: 'Invalid media object key.' });
+    }
+
+    if (typeof uploadId !== 'string' || !uploadId.trim()) {
+      return res.status(400).json({ error: 'A valid uploadId is required.' });
+    }
+
+    if (
+      !Number.isInteger(partNumber) ||
+      partNumber < 1 ||
+      partNumber > R2_MAX_MULTIPART_PARTS
+    ) {
+      return res.status(400).json({ error: 'Invalid multipart part number.' });
+    }
+
+    // Confirm this upload session belongs to the supplied object key.
+    await verifyMultipartSession(key, uploadId);
+
+    const uploadUrl = await getSignedUrl(
+      r2Client,
+      new UploadPartCommand({
+        Bucket: r2BucketName,
+        Key: key,
+        UploadId: uploadId,
+        PartNumber: partNumber,
+      }),
+      {
+        expiresIn: R2_MULTIPART_URL_TTL_SECONDS,
+      }
+    );
+
+    return res.status(200).json({
+      success: true,
+      uploadUrl,
+      partNumber,
+      expiresIn: R2_MULTIPART_URL_TTL_SECONDS,
+    });
+
+  } catch (err) {
+    console.error('❌ /media/multipart/part-url error:', err);
+    return res.status(400).json({
+      error: 'Could not create a signed URL for this upload part.',
+    });
+  }
+});
+
+
+// COMPLETE MULTIPART UPLOAD
+// POST /media/multipart/complete
+app.post('/media/multipart/complete', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded) return;
+
+    const { key, uploadId, parts } = req.body || {};
+
+    if (!isValidMediaKeyForUser(key, decoded.uid)) {
+      return res.status(400).json({ error: 'Invalid media object key.' });
+    }
+
+    if (typeof uploadId !== 'string' || !uploadId.trim()) {
+      return res.status(400).json({ error: 'A valid uploadId is required.' });
+    }
+
+    if (
+      !Array.isArray(parts) ||
+      parts.length === 0 ||
+      parts.length > R2_MAX_MULTIPART_PARTS
+    ) {
+      return res.status(400).json({
+        error: 'A valid list of uploaded parts is required.',
+      });
+    }
+
+    const keyFolder = key.split('/')[1];
+
+    const listed = await verifyMultipartSession(key, uploadId);
+
+    const r2Parts = Array.isArray(listed.Parts) ? listed.Parts : [];
+
+    const r2ByNumber = new Map(
+      r2Parts.map((part) => [part.PartNumber, part])
+    );
+
+    const suppliedByNumber = new Map();
+
+    for (const part of parts) {
+      const number = Number(part?.PartNumber);
+      const etag = normalizeEtag(part?.ETag);
+
+      if (
+        !Number.isInteger(number) ||
+        number < 1 ||
+        number > R2_MAX_MULTIPART_PARTS ||
+        !etag ||
+        suppliedByNumber.has(number)
+      ) {
+        return res.status(400).json({
+          error: 'The uploaded parts list contains an invalid or duplicate part.',
+        });
+      }
+
+      suppliedByNumber.set(number, etag);
+    }
+
+    const orderedNumbers = [...suppliedByNumber.keys()]
+      .sort((a, b) => a - b);
+
+    if (orderedNumbers.length !== r2Parts.length) {
+      return res.status(400).json({
+        error: 'The uploaded parts do not match the R2 upload session.',
+      });
+    }
+
+    const canonicalParts = [];
+
+    for (let index = 0; index < orderedNumbers.length; index++) {
+      const partNumber = orderedNumbers[index];
+
+      if (partNumber !== index + 1) {
+        return res.status(400).json({
+          error: 'Multipart parts must be numbered consecutively from 1.',
+        });
+      }
+
+      const actual = r2ByNumber.get(partNumber);
+
+      if (
+        !actual?.ETag ||
+        normalizeEtag(actual.ETag) !== suppliedByNumber.get(partNumber)
+      ) {
+        return res.status(400).json({
+          error: `Part ${partNumber} could not be verified.`,
+        });
+      }
+
+      canonicalParts.push({
+        PartNumber: partNumber,
+        ETag: actual.ETag,
+      });
+    }
+
+    await r2Client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: r2BucketName,
+        Key: key,
+        UploadId: uploadId,
+        MultipartUpload: {
+          Parts: canonicalParts,
+        },
+      })
+    );
+
+    // Verify completed object.
+    const head = await r2Client.send(
+      new HeadObjectCommand({
+        Bucket: r2BucketName,
+        Key: key,
+      })
+    );
+
+    const metadata = head.Metadata || {};
+    const contentType = head.ContentType || '';
+    const mediaType = R2_MEDIA_TYPES[contentType];
+    const sizeBytes = Number(head.ContentLength || 0);
+
+    if (
+      metadata.owneruid !== decoded.uid ||
+      metadata.folder !== keyFolder
+    ) {
+      await r2Client.send(
+        new DeleteObjectCommand({
+          Bucket: r2BucketName,
+          Key: key,
+        })
+      );
+
+      return res.status(403).json({
+        error: 'Media ownership verification failed. Object deleted.',
+      });
+    }
+
+    if (!mediaType || sizeBytes <= 0) {
+      await r2Client.send(
+        new DeleteObjectCommand({
+          Bucket: r2BucketName,
+          Key: key,
+        })
+      );
+
+      return res.status(400).json({
+        error: 'Unsupported media type or empty file. Object deleted.',
+      });
+    }
+
+    if (sizeBytes > mediaType.maxBytes) {
+      await r2Client.send(
+        new DeleteObjectCommand({
+          Bucket: r2BucketName,
+          Key: key,
+        })
+      );
+
+      return res.status(413).json({
+        error: 'Uploaded file exceeded the allowed size and was deleted.',
+        maxBytes: mediaType.maxBytes,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      key,
+      contentType,
+      sizeBytes,
+    });
+
+  } catch (err) {
+    console.error('❌ /media/multipart/complete error:', err);
+    return res.status(500).json({
+      error: 'Could not complete or verify multipart upload.',
+    });
+  }
+});
+
+
+// ABORT UNFINISHED MULTIPART UPLOAD
+// POST /media/multipart/abort
+app.post('/media/multipart/abort', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded) return;
+
+    const { key, uploadId } = req.body || {};
+
+    if (!isValidMediaKeyForUser(key, decoded.uid)) {
+      return res.status(400).json({ error: 'Invalid media object key.' });
+    }
+
+    if (typeof uploadId !== 'string' || !uploadId.trim()) {
+      return res.status(400).json({ error: 'A valid uploadId is required.' });
+    }
+
+    await r2Client.send(
+      new AbortMultipartUploadCommand({
+        Bucket: r2BucketName,
+        Key: key,
+        UploadId: uploadId,
+      })
+    );
+
+    return res.status(200).json({ success: true });
+
+  } catch (err) {
+    if (
+      err.name === 'NoSuchUpload' ||
+      err.$metadata?.httpStatusCode === 404
+    ) {
+      return res.status(200).json({
+        success: true,
+        alreadyClosed: true,
+      });
+    }
+
+    console.error('❌ /media/multipart/abort error:', err);
+
+    return res.status(500).json({
+      error: 'Could not abort multipart upload.',
+    });
+  }
+});
+
+
 // ============================================================
 // PRIVATE R2 MOMENT VIEW — AUTHENTICATED AND AUTHORIZED
 // ============================================================
