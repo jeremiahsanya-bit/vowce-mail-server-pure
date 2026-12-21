@@ -8,6 +8,7 @@ const {
   PutObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  HeadBucketCommand,
   DeleteObjectCommand,
   CreateMultipartUploadCommand,
   UploadPartCommand,
@@ -965,6 +966,23 @@ app.post('/media/upload-url', async (req, res) => {
       },
     });
 
+
+// TEMPORARY: Verify direct R2 authentication
+try {
+  await r2Client.send(
+    new HeadBucketCommand({
+      Bucket: r2BucketName,
+    })
+  );
+
+  console.log('[VOWCE R2 AUTH CHECK] Direct R2 authentication: SUCCESS');
+} catch (authError) {
+  console.error('[VOWCE R2 AUTH CHECK] Direct R2 authentication: FAILED', {
+    name: authError.name,
+    message: authError.message,
+    statusCode: authError.$metadata?.httpStatusCode,
+  });
+}
     // Generate temporary signed URL
     const uploadUrl = await getSignedUrl(
       r2Client,
