@@ -974,6 +974,21 @@ app.post('/media/upload-url', async (req, res) => {
       }
     );
 
+    const signedUrl = new URL(uploadUrl);
+
+console.log('[VOWCE R2 SIGNING CHECK]', {
+  host: signedUrl.host,
+  path: signedUrl.pathname,
+  algorithm: signedUrl.searchParams.get('X-Amz-Algorithm'),
+  credentialScope: signedUrl.searchParams
+    .get('X-Amz-Credential')
+    ?.split('/')
+    .slice(1)
+    .join('/'),
+  signedHeaders: signedUrl.searchParams.get('X-Amz-SignedHeaders'),
+  date: signedUrl.searchParams.get('X-Amz-Date'),
+});
+
     return res.status(200).json({
       uploadUrl,
       key,
