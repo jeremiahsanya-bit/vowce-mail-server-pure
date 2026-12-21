@@ -974,6 +974,18 @@ app.post('/media/upload-url', async (req, res) => {
       }
     );
 
+    // Check whether the signed URL uses the configured R2 Access Key ID
+const credential = new URL(uploadUrl).searchParams.get('X-Amz-Credential');
+
+console.log('[VOWCE R2 KEY CHECK]', {
+  signedAccessKeyId: credential?.split('/')[0] ?? 'MISSING',
+  configuredAccessKeyId: process.env.R2_ACCESS_KEY_ID ?? 'MISSING',
+  accessKeyIdsMatch:
+    credential?.split('/')[0] === process.env.R2_ACCESS_KEY_ID,
+  secretAccessKeyPresent:
+    Boolean(process.env.R2_SECRET_ACCESS_KEY),
+});
+
     const signedUrl = new URL(uploadUrl);
 
 console.log('[VOWCE R2 SIGNING CHECK]', {
