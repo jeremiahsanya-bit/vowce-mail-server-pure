@@ -1150,6 +1150,117 @@ console.log('[VOWCE R2 SIGNING CHECK]', {
   }
 });
 
+// ============================================================
+// 7A-1. DIRECT R2 MEDIA UPLOAD
+// POST /media/upload
+// Flutter sends file bytes to Render.
+// Render verifies Firebase authentication and uploads to R2.
+// ============================================================
+
+app.post(
+  '/media/upload',
+  express.raw({
+    type: 'application/octet-stream',
+    limit: '25mb',
+  }),
+  async (req, res) => {
+    try {
+      if (!requireR2(res)) return;
+
+      const decoded = await verifyFirebaseBearerToken(req, res);
+      if (!decoded) return;
+
+      const uid = decoded.uid;
+      const folder = req.headers['x-vowce-folder'];
+      const contentType = req.headers['x-vowce-content-type'];
+      const fileName = req.headers['x-vowce-file-name'];
+
+      if (
+        typeof folder !== 'string' ||
+        !R2_ALLOWED_FOLDERS.has(folder)
+      ) {
+        return res.status(400).json({
+          error: 'Invalid media folder.',
+        });
+      }
+
+      if (
+        typeof contentType !== 'string' ||
+        !R2_MEDIA_TYPES[contentType]
+      ) {
+        return res.status(400).json({
+          error: 'Unsupported media content type.',
+        });
+      }
+
+      if (
+        typeof fileName !== 'string' ||
+        !fileName.trim() ||
+        fileName.length > 255
+      ) {
+        return res.status(400).json({
+          error: 'A valid file name is required.',
+        });
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length <= 0) {
+        return res.status(400).json({
+          error: 'No media file was received.',
+        });
+      }
+
+      const mediaType = R2_MEDIA_TYPES[contentType];
+      const sizeBytes = req.body.length;
+
+      if (sizeBytes > mediaType.maxBytes) {
+        return res.status(413).json({
+          error: 'File exceeds the maximum allowed size.',
+          maxBytes: mediaType.maxBytes,
+        });
+      }
+
+      const key =
+        `${uid}/${folder}/${crypto.randomUUID()}.${mediaType.extension}`;
+
+      await r2Client.send(
+        new PutObjectCommand({
+          Bucket: r2BucketName,
+          Key: key,
+          Body: req.body,
+          ContentType: contentType,
+          Metadata: {
+            owneruid: uid,
+            folder: folder,
+          },
+        })
+      );
+
+      console.log('[VOWCE R2] Direct upload successful:', {
+        uid,
+        folder,
+        key,
+        sizeBytes,
+      });
+
+      return res.status(200).json({
+        success: true,
+        key,
+        contentType,
+        sizeBytes,
+      });
+    } catch (err) {
+      console.error('[VOWCE R2] Direct upload failed:', {
+        message: err.message,
+        name: err.name,
+        statusCode: err.$metadata?.httpStatusCode,
+      });
+
+      return res.status(500).json({
+        error: 'Could not upload media to storage.',
+      });
+    }
+  }
+);
 
 // ============================================================
 // 7B. VERIFY COMPLETED R2 UPLOAD
