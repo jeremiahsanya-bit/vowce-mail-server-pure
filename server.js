@@ -991,6 +991,42 @@ try {
       }
     );
 
+    // TEMPORARY: Test direct R2 PUT without presigning
+const directTestKey =
+  `${uid}/moments/r2-direct-test-${crypto.randomUUID()}.txt`;
+
+try {
+  await r2Client.send(
+    new PutObjectCommand({
+      Bucket: r2BucketName,
+      Key: directTestKey,
+      Body: Buffer.from('VOWCE DIRECT R2 TEST'),
+      ContentType: 'text/plain',
+      Metadata: {
+        owneruid: uid,
+        folder: 'moments',
+      },
+    })
+  );
+
+  console.log('[VOWCE R2 DIRECT PUT TEST] SUCCESS');
+
+  await r2Client.send(
+    new DeleteObjectCommand({
+      Bucket: r2BucketName,
+      Key: directTestKey,
+    })
+  );
+
+  console.log('[VOWCE R2 DIRECT PUT TEST] Test object deleted.');
+} catch (error) {
+  console.error('[VOWCE R2 DIRECT PUT TEST] FAILED:', {
+    name: error.name,
+    message: error.message,
+    statusCode: error.$metadata?.httpStatusCode,
+  });
+}
+
     // ============================================================
 // TEMPORARY R2 PRESIGNED URL TEST
 // Tests whether Render can PUT to R2 using its own signed URL.
