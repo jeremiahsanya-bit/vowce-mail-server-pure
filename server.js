@@ -785,6 +785,10 @@ const r2Client =
     ? new S3Client({
         region: r2Region,
         endpoint: r2Endpoint,
+
+       requestChecksumCalculation: 'WHEN_REQUIRED',
+       responseChecksumValidation: 'WHEN_REQUIRED',
+      
         credentials: {
           accessKeyId: process.env.R2_ACCESS_KEY_ID,
           secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
