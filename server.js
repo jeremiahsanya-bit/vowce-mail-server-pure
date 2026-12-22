@@ -992,6 +992,70 @@ try {
       }
     );
 
+    // ============================================================
+// TEMPORARY R2 PRESIGNED URL TEST
+// Tests whether Render can PUT to R2 using its own signed URL.
+// The test object is deleted immediately after the test.
+// ============================================================
+
+const diagnosticKey =
+  `${uid}/moments/r2-signature-test-${crypto.randomUUID()}.txt`;
+
+try {
+  const diagnosticCommand = new PutObjectCommand({
+    Bucket: r2BucketName,
+    Key: diagnosticKey,
+    ContentType: 'text/plain',
+    Metadata: {
+      owneruid: uid,
+      folder: 'moments',
+    },
+  });
+
+  const diagnosticUrl = await getSignedUrl(
+    r2Client,
+    diagnosticCommand,
+    {
+      expiresIn: 300,
+    }
+  );
+
+  const diagnosticResponse = await fetch(diagnosticUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'text/plain',
+      'x-amz-meta-owneruid': uid,
+      'x-amz-meta-folder': 'moments',
+    },
+    body: Buffer.from('VOWCE R2 SIGNATURE TEST'),
+  });
+
+  const diagnosticBody = await diagnosticResponse.text();
+
+  console.log('[VOWCE R2 PRESIGNED TEST]', {
+    status: diagnosticResponse.status,
+    success: diagnosticResponse.ok,
+    response: diagnosticBody.substring(0, 1000),
+  });
+
+  if (diagnosticResponse.ok) {
+    await r2Client.send(
+      new DeleteObjectCommand({
+        Bucket: r2BucketName,
+        Key: diagnosticKey,
+      })
+    );
+
+    console.log('[VOWCE R2 PRESIGNED TEST] Test object deleted.');
+  }
+} catch (diagnosticError) {
+  console.error('[VOWCE R2 PRESIGNED TEST] FAILED:', {
+    name: diagnosticError.name,
+    message: diagnosticError.message,
+    statusCode: diagnosticError.$metadata?.httpStatusCode,
+  });
+}
+
     // Check whether the signed URL uses the configured R2 Access Key ID
 const credential = new URL(uploadUrl).searchParams.get('X-Amz-Credential');
 
