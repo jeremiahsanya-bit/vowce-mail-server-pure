@@ -1153,24 +1153,69 @@ console.log('[VOWCE R2 SIGNING CHECK]', {
 // ============================================================
 // 7A-1. DIRECT R2 MEDIA UPLOAD
 // POST /media/upload
+//
 // Flutter sends file bytes to Render.
 // Render verifies Firebase authentication and uploads to R2.
+//
+// Direct upload limit: 50 MiB.
+// Files larger than this must use the multipart upload routes.
 // ============================================================
+
+const DIRECT_R2_UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
 
 app.post(
   '/media/upload',
-  express.raw({
-    type: 'application/octet-stream',
-    limit: '25mb',
-  }),
+
+  // Handle raw request parsing errors explicitly.
+  // This ensures oversized requests receive JSON instead of
+  // Express's default HTML error response.
+  (req, res, next) => {
+    express.raw({
+      type: 'application/octet-stream',
+      limit: DIRECT_R2_UPLOAD_MAX_BYTES,
+    })(req, res, (err) => {
+      if (!err) return next();
+
+      if (err.type === 'entity.too.large' || err.status === 413) {
+        return res.status(413).json({
+          success: false,
+          error: 'File is too large for direct upload. Use multipart upload.',
+          maxBytes: DIRECT_R2_UPLOAD_MAX_BYTES,
+        });
+      }
+
+      console.error('[VOWCE R2] Request parsing failed:', err.message);
+
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid media upload request.',
+      });
+    });
+  },
+
   async (req, res) => {
+    let uploadedKey = null;
+
     try {
+      // --------------------------------------------------------
+      // 1. Confirm R2 configuration
+      // --------------------------------------------------------
       if (!requireR2(res)) return;
 
+      // --------------------------------------------------------
+      // 2. Verify Firebase authentication
+      // --------------------------------------------------------
       const decoded = await verifyFirebaseBearerToken(req, res);
-      if (!decoded) return;
+
+      if (!decoded || !decoded.uid) {
+        return;
+      }
 
       const uid = decoded.uid;
+
+      // --------------------------------------------------------
+      // 3. Read and validate request headers
+      // --------------------------------------------------------
       const folder = req.headers['x-vowce-folder'];
       const contentType = req.headers['x-vowce-content-type'];
       const fileName = req.headers['x-vowce-file-name'];
@@ -1180,15 +1225,20 @@ app.post(
         !R2_ALLOWED_FOLDERS.has(folder)
       ) {
         return res.status(400).json({
+          success: false,
           error: 'Invalid media folder.',
         });
       }
 
       if (
         typeof contentType !== 'string' ||
-        !R2_MEDIA_TYPES[contentType]
+        !Object.prototype.hasOwnProperty.call(
+          R2_MEDIA_TYPES,
+          contentType
+        )
       ) {
         return res.status(400).json({
+          success: false,
           error: 'Unsupported media content type.',
         });
       }
@@ -1196,15 +1246,21 @@ app.post(
       if (
         typeof fileName !== 'string' ||
         !fileName.trim() ||
-        fileName.length > 255
+        fileName.length > 255 ||
+        /[\r\n\0]/.test(fileName)
       ) {
         return res.status(400).json({
+          success: false,
           error: 'A valid file name is required.',
         });
       }
 
-      if (!Buffer.isBuffer(req.body) || req.body.length <= 0) {
+      // --------------------------------------------------------
+      // 4. Validate uploaded file bytes
+      // --------------------------------------------------------
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
         return res.status(400).json({
+          success: false,
           error: 'No media file was received.',
         });
       }
@@ -1212,22 +1268,59 @@ app.post(
       const mediaType = R2_MEDIA_TYPES[contentType];
       const sizeBytes = req.body.length;
 
+      if (!mediaType || !mediaType.extension || !mediaType.maxBytes) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid media type configuration.',
+        });
+      }
+
+      // Respect the maximum size configured for this media type.
       if (sizeBytes > mediaType.maxBytes) {
         return res.status(413).json({
+          success: false,
           error: 'File exceeds the maximum allowed size.',
           maxBytes: mediaType.maxBytes,
         });
       }
 
-      const key =
-        `${uid}/${folder}/${crypto.randomUUID()}.${mediaType.extension}`;
+      // Direct uploads are limited to 50 MiB.
+      // Larger supported files must use multipart upload.
+      if (sizeBytes > DIRECT_R2_UPLOAD_MAX_BYTES) {
+        return res.status(413).json({
+          success: false,
+          error: 'File is too large for direct upload. Use multipart upload.',
+          maxBytes: DIRECT_R2_UPLOAD_MAX_BYTES,
+        });
+      }
 
+      // --------------------------------------------------------
+      // 5. Generate a unique R2 object key
+      // --------------------------------------------------------
+      const safeExtension = String(mediaType.extension)
+        .replace(/^\./, '')
+        .toLowerCase();
+
+      if (!/^[a-z0-9]{1,10}$/.test(safeExtension)) {
+        return res.status(500).json({
+          success: false,
+          error: 'Invalid media extension configuration.',
+        });
+      }
+
+      const key =
+        `${uid}/${folder}/${crypto.randomUUID()}.${safeExtension}`;
+
+      // --------------------------------------------------------
+      // 6. Upload directly to Cloudflare R2
+      // --------------------------------------------------------
       await r2Client.send(
         new PutObjectCommand({
           Bucket: r2BucketName,
           Key: key,
           Body: req.body,
           ContentType: contentType,
+          ContentLength: sizeBytes,
           Metadata: {
             owneruid: uid,
             folder: folder,
@@ -1235,27 +1328,36 @@ app.post(
         })
       );
 
+      uploadedKey = key;
+
+      // --------------------------------------------------------
+      // 7. Return upload result to Flutter
+      // --------------------------------------------------------
       console.log('[VOWCE R2] Direct upload successful:', {
         uid,
         folder,
         key,
+        contentType,
         sizeBytes,
       });
 
       return res.status(200).json({
         success: true,
-        key,
-        contentType,
-        sizeBytes,
+        key: key,
+        contentType: contentType,
+        sizeBytes: sizeBytes,
       });
+
     } catch (err) {
       console.error('[VOWCE R2] Direct upload failed:', {
         message: err.message,
         name: err.name,
         statusCode: err.$metadata?.httpStatusCode,
+        key: uploadedKey,
       });
 
       return res.status(500).json({
+        success: false,
         error: 'Could not upload media to storage.',
       });
     }
