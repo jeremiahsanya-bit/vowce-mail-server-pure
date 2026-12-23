@@ -100,8 +100,34 @@ async function deleteMomentR2Media(data, momentId) {
   const keys = getMomentR2Keys(data);
   const userId = data.userId;
 
+  const mediaCount = Number(data.mediaCount || 0);
+
+  const expectsMedia =
+    mediaCount > 0 ||
+    data.hasAudio === true ||
+    ["photo", "video"].includes(
+      String(data.type || "").toLowerCase()
+    );
+
+  // Never delete a media-bearing Moment document
+  // when its R2 object keys cannot be found.
+  if (expectsMedia && keys.length === 0) {
+    throw new Error(
+      `Moment ${momentId} contains media but has no R2 object keys.`
+    );
+  }
+
   if (keys.length > 0 && !userId) {
-    throw new Error(`Moment ${momentId} has no userId.`);
+    throw new Error(
+      `Moment ${momentId} has R2 keys but no userId.`
+    );
+  }
+
+  // Audio Moments must have an audio object key.
+  if (data.hasAudio === true && !data.audioKey) {
+    throw new Error(
+      `Moment ${momentId} has audio but audioKey is missing.`
+    );
   }
 
   let deletedCount = 0;
