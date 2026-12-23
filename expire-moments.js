@@ -9,9 +9,14 @@ const {
 // FIREBASE INITIALIZATION
 // ============================================================
 
-const serviceAccount = JSON.parse(
-  process.env.FIREBASE_SERVICE_ACCOUNT_JSON
-);
+const serviceAccountJson =
+  process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+if (!serviceAccountJson) {
+  throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON is missing.");
+}
+
+const serviceAccount = JSON.parse(serviceAccountJson);
 
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
@@ -44,7 +49,7 @@ const r2Client = new S3Client({
 });
 
 // ============================================================
-// COLLECT R2 OBJECT KEYS
+// COLLECT UNIQUE R2 OBJECT KEYS
 // ============================================================
 
 function getMomentR2Keys(data) {
@@ -70,7 +75,7 @@ function getMomentR2Keys(data) {
 }
 
 // ============================================================
-// VALIDATE R2 KEY OWNERSHIP
+// VALIDATE R2 OBJECT OWNERSHIP
 // Expected structure: userId/moments/filename
 // ============================================================
 
@@ -86,10 +91,34 @@ function validateMomentKey(key, userId) {
     parts[0] !== userId ||
     parts[1] !== "moments" ||
     !parts[2] ||
-    parts[2].includes("..")
+    parts[2].includes("..") ||
+    parts[2].includes("\\")
   ) {
     throw new Error(`Rejected unexpected R2 key: ${key}`);
   }
+}
+
+// ============================================================
+// CHECK WHETHER MOMENT EXPECTS MEDIA
+// ============================================================
+
+function momentExpectsMedia(data) {
+  const mediaCount = Number(data.mediaCount || 0);
+
+  const type = String(data.type || "").toLowerCase();
+
+  const hasMediaUrls =
+    (typeof data.mediaUrl === "string" && data.mediaUrl.trim()) ||
+    (Array.isArray(data.mediaUrls) && data.mediaUrls.some(
+      url => typeof url === "string" && url.trim()
+    ));
+
+  return (
+    mediaCount > 0 ||
+    data.hasAudio === true ||
+    hasMediaUrls ||
+    ["photo", "video", "image"].includes(type)
+  );
 }
 
 // ============================================================
@@ -100,31 +129,20 @@ async function deleteMomentR2Media(data, momentId) {
   const keys = getMomentR2Keys(data);
   const userId = data.userId;
 
-  const mediaCount = Number(data.mediaCount || 0);
-
-  const expectsMedia =
-    mediaCount > 0 ||
-    data.hasAudio === true ||
-    ["photo", "video"].includes(
-      String(data.type || "").toLowerCase()
-    );
-
-  // Never delete a media-bearing Moment document
-  // when its R2 object keys cannot be found.
-  if (expectsMedia && keys.length === 0) {
+  if (momentExpectsMedia(data) && keys.length === 0) {
     throw new Error(
-      `Moment ${momentId} contains media but has no R2 object keys.`
+      `Moment ${momentId} expects media but contains no R2 object keys.`
     );
   }
 
   if (keys.length > 0 && !userId) {
-    throw new Error(
-      `Moment ${momentId} has R2 keys but no userId.`
-    );
+    throw new Error(`Moment ${momentId} has no userId.`);
   }
 
-  // Audio Moments must have an audio object key.
-  if (data.hasAudio === true && !data.audioKey) {
+  if (
+    data.hasAudio === true &&
+    (typeof data.audioKey !== "string" || !data.audioKey.trim())
+  ) {
     throw new Error(
       `Moment ${momentId} has audio but audioKey is missing.`
     );
@@ -170,10 +188,10 @@ async function updateExpiredMoments() {
   let totalDeleted = 0;
   let totalR2ObjectsDeleted = 0;
   let totalFailed = 0;
-
   let lastDocument = null;
 
-  console.log("Starting Vowce Moment expiration and R2 cleanup...");
+  console.log("Starting Vowce R2 Moment cleanup...");
+  console.log(`R2 bucket: ${r2BucketName}`);
 
   while (true) {
     let query = db
@@ -192,20 +210,25 @@ async function updateExpiredMoments() {
       break;
     }
 
-    // Advance the cursor even if some documents fail.
     lastDocument = snapshot.docs[snapshot.docs.length - 1];
 
     for (const doc of snapshot.docs) {
       const data = doc.data();
 
       try {
-        // 1. Delete R2 media first.
+        console.log(`Checking expired Moment: ${doc.id}`);
+
+        const keys = getMomentR2Keys(data);
+
+        console.log(
+          `Moment ${doc.id}: found ${keys.length} unique R2 key(s).`
+        );
+
         const deletedKeys = await deleteMomentR2Media(
           data,
           doc.id
         );
 
-        // 2. Delete Firestore only after R2 succeeds.
         await doc.ref.delete();
 
         totalDeleted++;
@@ -222,9 +245,6 @@ async function updateExpiredMoments() {
           `Cleanup failed for Moment ${doc.id}:`,
           error.message
         );
-
-        // Keep the document.
-        // The next scheduled cron execution will retry it.
       }
     }
   }
