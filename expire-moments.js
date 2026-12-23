@@ -19,11 +19,11 @@ const db = admin.firestore();
 
 // ============================================================
 // CLOUDFLARE R2 CONFIGURATION
-// Uses the same Render environment variables as server.js.
 // ============================================================
 
 const r2AccountId = process.env.R2_ACCOUNT_ID;
 const r2BucketName = process.env.R2_BUCKET_NAME;
+
 const r2Endpoint =
   process.env.R2_ENDPOINT ||
   (r2AccountId
@@ -42,7 +42,7 @@ const r2Client = new S3Client({
 });
 
 // ============================================================
-// COLLECT R2 OBJECT KEYS FROM A MOMENT
+// COLLECT R2 OBJECT KEYS
 // ============================================================
 
 function getMomentR2Keys(data) {
@@ -68,8 +68,8 @@ function getMomentR2Keys(data) {
 }
 
 // ============================================================
-// VALIDATE THAT THE OBJECT BELONGS TO THIS MOMENT OWNER
-// Expected key structure: userId/moments/filename
+// VALIDATE R2 KEY OWNERSHIP
+// Expected structure: userId/moments/filename
 // ============================================================
 
 function validateMomentKey(key, userId) {
@@ -98,9 +98,11 @@ async function deleteMomentR2Media(data, momentId) {
   const keys = getMomentR2Keys(data);
   const userId = data.userId;
 
-  if (!userId) {
+  if (keys.length > 0 && !userId) {
     throw new Error(`Moment ${momentId} has no userId.`);
   }
+
+  let deletedCount = 0;
 
   for (const key of keys) {
     validateMomentKey(key, userId);
@@ -112,10 +114,12 @@ async function deleteMomentR2Media(data, momentId) {
       })
     );
 
+    deletedCount++;
+
     console.log(`Deleted R2 object: ${key}`);
   }
 
-  return keys.length;
+  return deletedCount;
 }
 
 // ============================================================
@@ -139,37 +143,48 @@ async function updateExpiredMoments() {
   let totalR2ObjectsDeleted = 0;
   let totalFailed = 0;
 
+  let lastDocument = null;
+
   console.log("Starting Vowce Moment expiration and R2 cleanup...");
 
   while (true) {
-    const snapshot = await db
+    let query = db
       .collection("moments")
       .where("expiresAt", "<=", now)
-      .limit(100)
-      .get();
+      .orderBy("expiresAt")
+      .limit(100);
+
+    if (lastDocument) {
+      query = query.startAfter(lastDocument);
+    }
+
+    const snapshot = await query.get();
 
     if (snapshot.empty) {
       break;
     }
 
+    // Advance the cursor even if some documents fail.
+    lastDocument = snapshot.docs[snapshot.docs.length - 1];
+
     for (const doc of snapshot.docs) {
       const data = doc.data();
 
       try {
-        // 1. Delete associated private R2 media first.
+        // 1. Delete R2 media first.
         const deletedKeys = await deleteMomentR2Media(
           data,
           doc.id
         );
 
-        // 2. Delete Firestore document only after R2 succeeds.
+        // 2. Delete Firestore only after R2 succeeds.
         await doc.ref.delete();
 
         totalDeleted++;
         totalR2ObjectsDeleted += deletedKeys;
 
         console.log(
-          `Moment ${doc.id} deleted. ` +
+          `Moment ${doc.id} deleted successfully. ` +
           `${deletedKeys} R2 object(s) cleaned up.`
         );
       } catch (error) {
@@ -180,8 +195,8 @@ async function updateExpiredMoments() {
           error.message
         );
 
-        // Keep Firestore document so the next scheduled
-        // cleanup can retry the R2 deletion.
+        // Keep the document.
+        // The next scheduled cron execution will retry it.
       }
     }
   }
