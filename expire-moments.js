@@ -9,10 +9,12 @@ const {
 // FIREBASE INITIALIZATION
 // ============================================================
 
+const serviceAccount = JSON.parse(
+  process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+);
+
 admin.initializeApp({
-  credential: admin.credential.cert(
-    "/etc/secrets/firebase-service-account.json"
-  ),
+  credential: admin.credential.cert(serviceAccount),
 });
 
 const db = admin.firestore();
