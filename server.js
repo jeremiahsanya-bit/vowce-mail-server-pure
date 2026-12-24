@@ -1877,29 +1877,38 @@ app.post('/media/multipart/abort', async (req, res) => {
   }
 });
 
-
 // ============================================================
 // PRIVATE R2 MOMENT VIEW — AUTHENTICATED AND AUTHORIZED
+// Supports original Moments and their reshares.
+// Flutter must send the ORIGINAL Moment ID for reshares.
 // ============================================================
 
 app.post('/media/moment-view-url', async (req, res) => {
   try {
+    // 1. Confirm R2 is configured.
     if (!requireR2(res)) return;
 
-    // 1. Authenticate the viewer.
+    // 2. Authenticate the viewer.
     const decoded = await verifyFirebaseBearerToken(req, res);
-    if (!decoded) return;
+    if (!decoded || !decoded.uid) return;
 
     const viewerUid = decoded.uid;
-    const { momentId } = req.body || {};
 
-    if (typeof momentId !== 'string' || !momentId.trim()) {
+    const suppliedMomentId = req.body?.momentId;
+
+    if (
+      typeof suppliedMomentId !== 'string' ||
+      !suppliedMomentId.trim()
+    ) {
       return res.status(400).json({
+        success: false,
         error: 'A valid momentId is required.',
       });
     }
 
-    // 2. Load the actual Moment document.
+    const momentId = suppliedMomentId.trim();
+
+    // 3. Load the original Moment document.
     const momentRef = admin.firestore()
       .collection('moments')
       .doc(momentId);
@@ -1908,6 +1917,7 @@ app.post('/media/moment-view-url', async (req, res) => {
 
     if (!momentSnapshot.exists) {
       return res.status(404).json({
+        success: false,
         error: 'Moment not found.',
       });
     }
@@ -1915,15 +1925,20 @@ app.post('/media/moment-view-url', async (req, res) => {
     const moment = momentSnapshot.data() || {};
     const creatorUid = moment.userId;
 
+    // Reshare documents must never be used as the media source.
+    // Flutter should resolve and send originalMomentId.
     if (!creatorUid || moment.isReshared === true) {
       return res.status(403).json({
+        success: false,
         error: 'This Moment cannot be viewed.',
       });
     }
 
-    // 3. Reject expired Moments.
+    // 4. Check Moment expiry.
     const expiryValue = moment.expiresAt;
-    const expiresAt = expiryValue &&
+
+    const expiresAt =
+      expiryValue &&
       typeof expiryValue.toDate === 'function'
         ? expiryValue.toDate()
         : expiryValue
@@ -1937,11 +1952,12 @@ app.post('/media/moment-view-url', async (req, res) => {
       expiresAt.getTime() <= Date.now()
     ) {
       return res.status(403).json({
+        success: false,
         error: 'This Moment has expired.',
       });
     }
 
-    // 4. Authorize the viewer using the Moment's visibility.
+    // 5. Authorize viewer using Moment visibility.
     let canView = viewerUid === creatorUid;
 
     if (!canView) {
@@ -1973,8 +1989,7 @@ app.post('/media/moment-view-url', async (req, res) => {
           break;
         }
 
-        // Match the current Home Feed's backwards-compatible
-        // behavior for other visibility values.
+        // Preserve existing backwards-compatible behavior.
         default:
           canView = true;
           break;
@@ -1983,28 +1998,36 @@ app.post('/media/moment-view-url', async (req, res) => {
 
     if (!canView) {
       return res.status(403).json({
+        success: false,
         error: 'You are not allowed to view this Moment.',
       });
     }
 
-    // 5. Get the R2 object key.
-    const mediaKey =
-      moment.mediaKey ||
-      (Array.isArray(moment.mediaKeys) ? moment.mediaKeys[0] : null);
+    // 6. Resolve the first available R2 media key.
+    const candidateKeys = [
+      moment.mediaKey,
+      ...(Array.isArray(moment.mediaKeys)
+        ? moment.mediaKeys
+        : []),
+    ];
 
-    if (
-      typeof mediaKey !== 'string' ||
-      !mediaKey ||
-      mediaKey.length > 1024
-    ) {
+    const mediaKey = candidateKeys.find(
+      (key) =>
+        typeof key === 'string' &&
+        key.trim().length > 0
+    );
+
+    if (!mediaKey || mediaKey.length > 1024) {
       return res.status(404).json({
+        success: false,
         error: 'This Moment has no private R2 media.',
       });
     }
 
-    // Only allow the creator's own Moments folder.
-    const keyParts = mediaKey.split('/');
+    const cleanMediaKey = mediaKey.trim();
+    const keyParts = cleanMediaKey.split('/');
 
+    // Only allow the original creator's Moments folder.
     if (
       keyParts.length !== 3 ||
       keyParts[0] !== creatorUid ||
@@ -2013,15 +2036,16 @@ app.post('/media/moment-view-url', async (req, res) => {
       keyParts[2].includes('..')
     ) {
       return res.status(403).json({
+        success: false,
         error: 'Invalid Moment media key.',
       });
     }
 
-    // 6. Verify that the object exists and belongs to its creator.
+    // 7. Verify the R2 object exists and belongs to the creator.
     const head = await r2Client.send(
       new HeadObjectCommand({
         Bucket: r2BucketName,
-        Key: mediaKey,
+        Key: cleanMediaKey,
       })
     );
 
@@ -2032,21 +2056,141 @@ app.post('/media/moment-view-url', async (req, res) => {
       metadata.folder !== 'moments'
     ) {
       return res.status(403).json({
+        success: false,
         error: 'Moment media ownership verification failed.',
       });
     }
 
-    // 7. Generate a short-lived private viewing URL.
+    // 8. Generate private media viewing URL.
     const viewUrl = await getSignedUrl(
       r2Client,
       new GetObjectCommand({
         Bucket: r2BucketName,
-        Key: mediaKey,
+        Key: cleanMediaKey,
       }),
       {
         expiresIn: 300,
       }
     );
+
+    // 9. Optionally generate private audio viewing URL.
+    // Audio failure must not prevent the main media URL
+    // from being returned.
+    let audioViewUrl = null;
+    let audioContentType = null;
+
+    const audioKey =
+      typeof moment.audioKey === 'string'
+        ? moment.audioKey.trim()
+        : '';
+
+    if (audioKey) {
+      try {
+        const audioParts = audioKey.split('/');
+
+        const validAudioKey =
+          audioKey.length <= 1024 &&
+          audioParts.length === 3 &&
+          audioParts[0] === creatorUid &&
+          audioParts[1] === 'moments' &&
+          Boolean(audioParts[2]) &&
+          !audioParts[2].includes('..');
+
+        if (!validAudioKey) {
+          console.warn(
+            '[VOWCE R2] Invalid Moment audio key:',
+            momentId
+          );
+        } else {
+          const audioHead = await r2Client.send(
+            new HeadObjectCommand({
+              Bucket: r2BucketName,
+              Key: audioKey,
+            })
+          );
+
+          const audioMetadata = audioHead.Metadata || {};
+
+          audioContentType = audioHead.ContentType || '';
+
+          const allowedAudioTypes = new Set([
+            'audio/mpeg',
+            'audio/mp4',
+            'audio/aac',
+          ]);
+
+          const audioSize = Number(
+            audioHead.ContentLength || 0
+          );
+
+          const validAudioObject =
+            audioMetadata.owneruid === creatorUid &&
+            audioMetadata.folder === 'moments' &&
+            allowedAudioTypes.has(audioContentType) &&
+            audioSize > 0 &&
+            audioSize <= 50 * MIB;
+
+          if (validAudioObject) {
+            audioViewUrl = await getSignedUrl(
+              r2Client,
+              new GetObjectCommand({
+                Bucket: r2BucketName,
+                Key: audioKey,
+              }),
+              {
+                expiresIn: 300,
+              }
+            );
+          } else {
+            console.warn(
+              '[VOWCE R2] Moment audio validation failed:',
+              momentId
+            );
+
+            audioContentType = null;
+          }
+        }
+      } catch (audioError) {
+        console.error(
+          '[VOWCE R2] Optional Moment audio signing failed:',
+          {
+            momentId,
+            message: audioError.message,
+          }
+        );
+
+        audioViewUrl = null;
+        audioContentType = null;
+      }
+    }
+
+    // 10. Return the response expected by Flutter.
+    return res.status(200).json({
+      success: true,
+      viewUrl,
+      contentType: head.ContentType || '',
+      audioViewUrl,
+      audioContentType,
+      expiresIn: 300,
+    });
+
+  } catch (err) {
+    console.error(
+      '❌ /media/moment-view-url error:',
+      {
+        message: err.message,
+        name: err.name,
+        statusCode: err.$metadata?.httpStatusCode,
+      }
+    );
+
+    return res.status(500).json({
+      success: false,
+      error: 'Could not generate the private Moment viewing URL.',
+    });
+  }
+});
+
 
 // ============================================================
 // OPTIONAL PRIVATE MOMENT AUDIO
