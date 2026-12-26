@@ -2003,7 +2003,9 @@ app.post('/media/moment-view-url', async (req, res) => {
       });
     }
 
+    
     // 6. Resolve the first available R2 media key.
+    // Text-only Moments may have audio without image/video media.
     const candidateKeys = [
       moment.mediaKey,
       ...(Array.isArray(moment.mediaKeys)
@@ -2017,61 +2019,70 @@ app.post('/media/moment-view-url', async (req, res) => {
         key.trim().length > 0
     );
 
-    if (!mediaKey || mediaKey.length > 1024) {
-      return res.status(404).json({
-        success: false,
-        error: 'This Moment has no private R2 media.',
-      });
-    }
+    // Main media is optional for text-only Moments.
+    let viewUrl = null;
+    let contentType = '';
 
-    const cleanMediaKey = mediaKey.trim();
-    const keyParts = cleanMediaKey.split('/');
-
-    // Only allow the original creator's Moments folder.
-    if (
-      keyParts.length !== 3 ||
-      keyParts[0] !== creatorUid ||
-      keyParts[1] !== 'moments' ||
-      !keyParts[2] ||
-      keyParts[2].includes('..')
-    ) {
-      return res.status(403).json({
-        success: false,
-        error: 'Invalid Moment media key.',
-      });
-    }
-
-    // 7. Verify the R2 object exists and belongs to the creator.
-    const head = await r2Client.send(
-      new HeadObjectCommand({
-        Bucket: r2BucketName,
-        Key: cleanMediaKey,
-      })
-    );
-
-    const metadata = head.Metadata || {};
-
-    if (
-      metadata.owneruid !== creatorUid ||
-      metadata.folder !== 'moments'
-    ) {
-      return res.status(403).json({
-        success: false,
-        error: 'Moment media ownership verification failed.',
-      });
-    }
-
-    // 8. Generate private media viewing URL.
-    const viewUrl = await getSignedUrl(
-      r2Client,
-      new GetObjectCommand({
-        Bucket: r2BucketName,
-        Key: cleanMediaKey,
-      }),
-      {
-        expiresIn: 300,
+    if (mediaKey) {
+      if (mediaKey.length > 1024) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid Moment media key.',
+        });
       }
-    );
+
+      const cleanMediaKey = mediaKey.trim();
+      const keyParts = cleanMediaKey.split('/');
+
+      // Only allow the original creator's Moments folder.
+      if (
+        keyParts.length !== 3 ||
+        keyParts[0] !== creatorUid ||
+        keyParts[1] !== 'moments' ||
+        !keyParts[2] ||
+        keyParts[2].includes('..')
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: 'Invalid Moment media key.',
+        });
+      }
+
+      // Verify that the R2 object exists and belongs to the creator.
+      const head = await r2Client.send(
+        new HeadObjectCommand({
+          Bucket: r2BucketName,
+          Key: cleanMediaKey,
+        })
+      );
+
+      const metadata = head.Metadata || {};
+
+      if (
+        metadata.owneruid !== creatorUid ||
+        metadata.folder !== 'moments'
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: 'Moment media ownership verification failed.',
+        });
+      }
+
+      // Generate private media viewing URL.
+      viewUrl = await getSignedUrl(
+        r2Client,
+        new GetObjectCommand({
+          Bucket: r2BucketName,
+          Key: cleanMediaKey,
+        }),
+        {
+          expiresIn: 300,
+        }
+      );
+
+      contentType = head.ContentType || '';
+    }
+
 
     // 9. Optionally generate private audio viewing URL.
     // Audio failure must not prevent the main media URL
@@ -2164,15 +2175,27 @@ app.post('/media/moment-view-url', async (req, res) => {
       }
     }
 
+
+    // Ensure at least one playable URL exists.
+    if (!viewUrl && !audioViewUrl) {
+      return res.status(404).json({
+        success: false,
+        error: 'This Moment has no playable media or audio.',
+      });
+    }
+
+
     // 10. Return the response expected by Flutter.
+   
     return res.status(200).json({
       success: true,
       viewUrl,
-      contentType: head.ContentType || '',
+      contentType,
       audioViewUrl,
       audioContentType,
       expiresIn: 300,
     });
+
 
   } catch (err) {
     console.error(
