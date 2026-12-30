@@ -1463,11 +1463,12 @@ app.post('/media/complete', async (req, res) => {
     }
 
     // Return verified upload information
-   return res.status(200).json({
+  return res.status(200).json({
   success: true,
   key,
   contentType,
   sizeBytes,
+  publicUrl: getPublicMediaUrl(key),
 });
 
   } catch (err) {
@@ -1813,12 +1814,13 @@ app.post('/media/multipart/complete', async (req, res) => {
       });
     }
 
-    return res.status(200).json({
-      success: true,
-      key,
-      contentType,
-      sizeBytes,
-    });
+   return res.status(200).json({
+  success: true,
+  key,
+  contentType,
+  sizeBytes,
+  publicUrl: getPublicMediaUrl(key),
+});
 
   } catch (err) {
     console.error('❌ /media/multipart/complete error:', err);
@@ -1876,6 +1878,121 @@ app.post('/media/multipart/abort', async (req, res) => {
     });
   }
 });
+
+
+// ============================================================
+// DELETE PROFILE IMAGE FROM R2
+// POST /media/profile-delete
+//
+// Only the authenticated user's own profiles/ objects
+// can be deleted through this endpoint.
+// ============================================================
+
+app.post('/media/profile-delete', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+
+    if (!decoded || !decoded.uid) return;
+
+    const uid = decoded.uid;
+    const key = req.body?.key;
+
+    // Strictly allow only uid/profiles/filename.
+    if (
+      typeof key !== 'string' ||
+      key.length > 1024
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid profile image key.',
+      });
+    }
+
+    const parts = key.split('/');
+
+    if (
+      parts.length !== 3 ||
+      parts[0] !== uid ||
+      parts[1] !== 'profiles' ||
+      !parts[2] ||
+      parts[2].includes('..') ||
+      parts[2].includes('\\')
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'You can only delete your own profile images.',
+      });
+    }
+
+    // Verify that the object exists and belongs to this user.
+    let head;
+
+    try {
+      head = await r2Client.send(
+        new HeadObjectCommand({
+          Bucket: r2BucketName,
+          Key: key,
+        })
+      );
+    } catch (err) {
+      if (
+        err.name === 'NotFound' ||
+        err.$metadata?.httpStatusCode === 404
+      ) {
+        return res.status(404).json({
+          success: false,
+          error: 'Profile image was not found in storage.',
+        });
+      }
+
+      throw err;
+    }
+
+    const metadata = head.Metadata || {};
+
+    if (
+      metadata.owneruid !== uid ||
+      metadata.folder !== 'profiles'
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Profile image ownership verification failed.',
+      });
+    }
+
+    // Delete only after authentication and ownership verification.
+    await r2Client.send(
+      new DeleteObjectCommand({
+        Bucket: r2BucketName,
+        Key: key,
+      })
+    );
+
+    console.log('[VOWCE R2] Profile image deleted:', {
+      uid,
+      key,
+    });
+
+    return res.status(200).json({
+      success: true,
+      key,
+    });
+
+  } catch (err) {
+    console.error('[VOWCE R2] Profile image deletion failed:', {
+      message: err.message,
+      name: err.name,
+    });
+
+    return res.status(500).json({
+      success: false,
+      error: 'Could not delete the profile image from storage.',
+    });
+  }
+});
+
 
 // ============================================================
 // PRIVATE R2 MOMENT VIEW — AUTHENTICATED AND AUTHORIZED
