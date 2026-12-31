@@ -1365,9 +1365,15 @@ app.post(
 );
 
 
+
 // ============================================================
 // 7B. VERIFY COMPLETED R2 UPLOAD
 // POST /media/complete
+//
+// Verifies uploaded objects in private Cloudflare R2.
+// Public delivery URL is OPTIONAL.
+// Profile images and private media can be delivered using
+// authenticated, temporary signed URLs.
 // ============================================================
 
 app.post('/media/complete', async (req, res) => {
@@ -1395,7 +1401,11 @@ app.post('/media/complete', async (req, res) => {
     // --------------------------------------------------------
     const { key } = req.body || {};
 
-    if (typeof key !== 'string' || !key.trim()) {
+    if (
+      typeof key !== 'string' ||
+      !key.trim() ||
+      key.length > 1024
+    ) {
       return res.status(400).json({
         success: false,
         error: 'A valid R2 object key is required.',
@@ -1469,7 +1479,8 @@ app.post('/media/complete', async (req, res) => {
           uid,
           key: cleanKey,
           ownerUid: metadata.owneruid,
-          folder: metadata.folder,
+          metadataFolder: metadata.folder,
+          requestedFolder: folder,
         }
       );
 
@@ -1487,16 +1498,34 @@ app.post('/media/complete', async (req, res) => {
       !Number.isSafeInteger(sizeBytes) ||
       sizeBytes <= 0
     ) {
-      await r2Client.send(
-        new DeleteObjectCommand({
-          Bucket: r2BucketName,
-          Key: cleanKey,
-        })
+      console.error(
+        '[VOWCE R2] Invalid uploaded object:',
+        {
+          key: cleanKey,
+          contentType,
+          sizeBytes,
+        }
       );
+
+      // Delete only after ownership has been verified.
+      try {
+        await r2Client.send(
+          new DeleteObjectCommand({
+            Bucket: r2BucketName,
+            Key: cleanKey,
+          })
+        );
+      } catch (deleteError) {
+        console.error(
+          '[VOWCE R2] Failed to delete invalid object:',
+          deleteError
+        );
+      }
 
       return res.status(400).json({
         success: false,
-        error: 'Unsupported media type or empty file. Invalid object deleted.',
+        error:
+          'Unsupported media type or empty file. Invalid object deletion attempted.',
       });
     }
 
@@ -1504,48 +1533,65 @@ app.post('/media/complete', async (req, res) => {
     // 8. Enforce maximum file size
     // --------------------------------------------------------
     if (sizeBytes > mediaType.maxBytes) {
-      await r2Client.send(
-        new DeleteObjectCommand({
-          Bucket: r2BucketName,
-          Key: cleanKey,
-        })
+      console.error(
+        '[VOWCE R2] Uploaded object exceeds size limit:',
+        {
+          key: cleanKey,
+          sizeBytes,
+          maxBytes: mediaType.maxBytes,
+        }
       );
+
+      // Delete only after ownership has been verified.
+      try {
+        await r2Client.send(
+          new DeleteObjectCommand({
+            Bucket: r2BucketName,
+            Key: cleanKey,
+          })
+        );
+      } catch (deleteError) {
+        console.error(
+          '[VOWCE R2] Failed to delete oversized object:',
+          deleteError
+        );
+      }
 
       return res.status(413).json({
         success: false,
-        error: 'Uploaded file exceeded the allowed size. Object deleted.',
+        error:
+          'Uploaded file exceeded the allowed size. Object deletion attempted.',
         maxBytes: mediaType.maxBytes,
       });
     }
 
     // --------------------------------------------------------
-    // 9. Generate public delivery URL
+    // 9. Generate optional public delivery URL
+    //
+    // IMPORTANT:
+    // R2_PUBLIC_BASE_URL is NOT required.
+    // Private R2 uploads remain successful without it.
     // --------------------------------------------------------
     const publicUrl = getPublicMediaUrl(cleanKey);
-
-    if (
-      typeof publicUrl !== 'string' ||
-      !publicUrl.trim()
-    ) {
-      console.error(
-        '[VOWCE R2] Public image delivery is not configured.',
-        {
-          key: cleanKey,
-          folder,
-        }
-      );
-
-      return res.status(503).json({
-        success: false,
-        error:
-          'R2 upload verified successfully, but public media delivery is not configured. Check R2_PUBLIC_BASE_URL on Render.',
-        key: cleanKey,
-      });
-    }
 
     // --------------------------------------------------------
     // 10. Return verified upload information to Flutter
     // --------------------------------------------------------
+    const responsePayload = {
+      success: true,
+      key: cleanKey,
+      contentType,
+      sizeBytes,
+    };
+
+    // Include publicUrl only when public delivery is configured.
+    if (
+      typeof publicUrl === 'string' &&
+      publicUrl.trim().length > 0
+    ) {
+      responsePayload.publicUrl = publicUrl.trim();
+    }
+
     console.log(
       '[VOWCE R2] Upload verification successful:',
       {
@@ -1554,17 +1600,11 @@ app.post('/media/complete', async (req, res) => {
         key: cleanKey,
         contentType,
         sizeBytes,
-        publicUrl,
+        publicDeliveryConfigured: Boolean(publicUrl),
       }
     );
 
-    return res.status(200).json({
-      success: true,
-      key: cleanKey,
-      contentType,
-      sizeBytes,
-      publicUrl,
-    });
+    return res.status(200).json(responsePayload);
 
   } catch (err) {
     console.error(
@@ -1583,6 +1623,114 @@ app.post('/media/complete', async (req, res) => {
   }
 });
 
+// ============================================================
+// PRIVATE PROFILE IMAGE VIEW
+// POST /media/profile-view
+// Authenticated users can view verified profile images.
+// ============================================================
+
+app.post('/media/profile-view', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded || !decoded.uid) return;
+
+    const key = req.body?.key;
+
+    if (typeof key !== 'string' || key.length > 1024) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid profile image key.',
+      });
+    }
+
+    const cleanKey = key.trim();
+    const parts = cleanKey.split('/');
+
+    // A profile key must be exactly:
+    // ownerUid/profiles/fileName
+    if (
+      parts.length !== 3 ||
+      !parts[0] ||
+      parts[1] !== 'profiles' ||
+      !parts[2] ||
+      parts.some(part => part.includes('..') || part.includes('\\')) ||
+      cleanKey.includes('?') ||
+      cleanKey.includes('#')
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid profile image key.',
+      });
+    }
+
+    const ownerUid = parts[0];
+
+    let head;
+
+    try {
+      head = await r2Client.send(
+        new HeadObjectCommand({
+          Bucket: r2BucketName,
+          Key: cleanKey,
+        })
+      );
+    } catch (err) {
+      if (
+        err.name === 'NotFound' ||
+        err.$metadata?.httpStatusCode === 404
+      ) {
+        return res.status(404).json({
+          success: false,
+          error: 'Profile image not found.',
+        });
+      }
+
+      throw err;
+    }
+
+    const metadata = head.Metadata || {};
+    const contentType = head.ContentType || '';
+
+    if (
+      metadata.owneruid !== ownerUid ||
+      metadata.folder !== 'profiles' ||
+      !contentType.startsWith('image/') ||
+      !head.ContentLength ||
+      head.ContentLength <= 0
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Profile image verification failed.',
+      });
+    }
+
+    const viewUrl = await getSignedUrl(
+      r2Client,
+      new GetObjectCommand({
+        Bucket: r2BucketName,
+        Key: cleanKey,
+      }),
+      { expiresIn: 300 }
+    );
+
+    return res.status(200).json({
+      success: true,
+      key: cleanKey,
+      viewUrl,
+      expiresIn: 300,
+      contentType,
+    });
+  } catch (error) {
+    console.error('[PROFILE IMAGE VIEW ERROR]', error);
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to generate profile image viewing URL.',
+    });
+  }
+});
 
 // ============================================================
 // DELETE PROFILE IMAGE FROM R2
@@ -2072,120 +2220,6 @@ app.post('/media/multipart/abort', async (req, res) => {
 
     return res.status(500).json({
       error: 'Could not abort multipart upload.',
-    });
-  }
-});
-
-
-// ============================================================
-// DELETE PROFILE IMAGE FROM R2
-// POST /media/profile-delete
-//
-// Only the authenticated user's own profiles/ objects
-// can be deleted through this endpoint.
-// ============================================================
-
-app.post('/media/profile-delete', async (req, res) => {
-  try {
-    if (!requireR2(res)) return;
-
-    const decoded = await verifyFirebaseBearerToken(req, res);
-
-    if (!decoded || !decoded.uid) return;
-
-    const uid = decoded.uid;
-    const key = req.body?.key;
-
-    // Strictly allow only uid/profiles/filename.
-    if (
-      typeof key !== 'string' ||
-      key.length > 1024
-    ) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid profile image key.',
-      });
-    }
-
-    const parts = key.split('/');
-
-    if (
-      parts.length !== 3 ||
-      parts[0] !== uid ||
-      parts[1] !== 'profiles' ||
-      !parts[2] ||
-      parts[2].includes('..') ||
-      parts[2].includes('\\')
-    ) {
-      return res.status(403).json({
-        success: false,
-        error: 'You can only delete your own profile images.',
-      });
-    }
-
-    // Verify that the object exists and belongs to this user.
-    let head;
-
-    try {
-      head = await r2Client.send(
-        new HeadObjectCommand({
-          Bucket: r2BucketName,
-          Key: key,
-        })
-      );
-    } catch (err) {
-      if (
-        err.name === 'NotFound' ||
-        err.$metadata?.httpStatusCode === 404
-      ) {
-        return res.status(404).json({
-          success: false,
-          error: 'Profile image was not found in storage.',
-        });
-      }
-
-      throw err;
-    }
-
-    const metadata = head.Metadata || {};
-
-    if (
-      metadata.owneruid !== uid ||
-      metadata.folder !== 'profiles'
-    ) {
-      return res.status(403).json({
-        success: false,
-        error: 'Profile image ownership verification failed.',
-      });
-    }
-
-    // Delete only after authentication and ownership verification.
-    await r2Client.send(
-      new DeleteObjectCommand({
-        Bucket: r2BucketName,
-        Key: key,
-      })
-    );
-
-    console.log('[VOWCE R2] Profile image deleted:', {
-      uid,
-      key,
-    });
-
-    return res.status(200).json({
-      success: true,
-      key,
-    });
-
-  } catch (err) {
-    console.error('[VOWCE R2] Profile image deletion failed:', {
-      message: err.message,
-      name: err.name,
-    });
-
-    return res.status(500).json({
-      success: false,
-      error: 'Could not delete the profile image from storage.',
     });
   }
 });
