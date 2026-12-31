@@ -1364,6 +1364,7 @@ app.post(
   }
 );
 
+
 // ============================================================
 // 7B. VERIFY COMPLETED R2 UPLOAD
 // POST /media/complete
@@ -1371,117 +1372,217 @@ app.post(
 
 app.post('/media/complete', async (req, res) => {
   try {
-    if (!requireR2(res)) return;
+    // --------------------------------------------------------
+    // 1. Confirm R2 is configured
+    // --------------------------------------------------------
+    if (!requireR2(res)) {
+      return;
+    }
 
+    // --------------------------------------------------------
+    // 2. Verify Firebase authentication
+    // --------------------------------------------------------
     const decoded = await verifyFirebaseBearerToken(req, res);
 
-    if (!decoded) return;
-
-    const { key } = req.body || {};
+    if (!decoded || !decoded.uid) {
+      return;
+    }
 
     const uid = decoded.uid;
 
-    // Verify that this object belongs to the authenticated user
-    if (!isValidMediaKeyForUser(key, uid)) {
+    // --------------------------------------------------------
+    // 3. Validate the submitted R2 key
+    // --------------------------------------------------------
+    const { key } = req.body || {};
+
+    if (typeof key !== 'string' || !key.trim()) {
       return res.status(400).json({
-        error: 'Invalid media object key.',
+        success: false,
+        error: 'A valid R2 object key is required.',
       });
     }
 
-    const parts = key.split('/');
-    const folder = parts[1];
+    const cleanKey = key.trim();
 
-    // Read uploaded object metadata from R2
+    if (!isValidMediaKeyForUser(cleanKey, uid)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Invalid media object key or ownership.',
+      });
+    }
+
+    const keyParts = cleanKey.split('/');
+    const folder = keyParts[1];
+
+    // --------------------------------------------------------
+    // 4. Retrieve the uploaded object from R2
+    // --------------------------------------------------------
     let head;
 
     try {
       head = await r2Client.send(
         new HeadObjectCommand({
           Bucket: r2BucketName,
-          Key: key,
+          Key: cleanKey,
         })
       );
-
     } catch (err) {
+      const statusCode = err.$metadata?.httpStatusCode;
+
       if (
         err.name === 'NotFound' ||
-        err.$metadata?.httpStatusCode === 404
+        err.name === 'NoSuchKey' ||
+        statusCode === 404
       ) {
         return res.status(404).json({
-          error: 'Uploaded media was not found.',
+          success: false,
+          error: 'Uploaded media was not found in R2.',
         });
       }
 
       throw err;
     }
 
+    // --------------------------------------------------------
+    // 5. Read actual R2 object metadata
+    // --------------------------------------------------------
     const metadata = head.Metadata || {};
 
-    const contentType = head.ContentType || '';
+    const contentType = String(head.ContentType || '')
+      .trim()
+      .toLowerCase();
+
+    const sizeBytes = Number(head.ContentLength);
 
     const mediaType = R2_MEDIA_TYPES[contentType];
 
-    const sizeBytes = Number(head.ContentLength || 0);
-
-    // Verify ownership
+    // --------------------------------------------------------
+    // 6. Verify ownership metadata
+    // --------------------------------------------------------
     if (
-      metadata.owneruid !== uid ||
-      metadata.folder !== folder
+      String(metadata.owneruid || '') !== uid ||
+      String(metadata.folder || '') !== folder
     ) {
+      console.error(
+        '[VOWCE R2] Ownership verification failed:',
+        {
+          uid,
+          key: cleanKey,
+          ownerUid: metadata.owneruid,
+          folder: metadata.folder,
+        }
+      );
+
       return res.status(403).json({
-        error: 'Media ownership verification failed.',
+        success: false,
+        error: 'R2 media ownership verification failed.',
       });
     }
 
-    // Reject unsupported or empty objects
-    if (!mediaType || sizeBytes <= 0) {
+    // --------------------------------------------------------
+    // 7. Validate content type and file size
+    // --------------------------------------------------------
+    if (
+      !mediaType ||
+      !Number.isSafeInteger(sizeBytes) ||
+      sizeBytes <= 0
+    ) {
       await r2Client.send(
         new DeleteObjectCommand({
           Bucket: r2BucketName,
-          Key: key,
+          Key: cleanKey,
         })
       );
 
       return res.status(400).json({
-        error: 'Unsupported media type or empty file. Object deleted.',
+        success: false,
+        error: 'Unsupported media type or empty file. Invalid object deleted.',
       });
     }
 
-    // Verify actual uploaded size
+    // --------------------------------------------------------
+    // 8. Enforce maximum file size
+    // --------------------------------------------------------
     if (sizeBytes > mediaType.maxBytes) {
       await r2Client.send(
         new DeleteObjectCommand({
           Bucket: r2BucketName,
-          Key: key,
+          Key: cleanKey,
         })
       );
 
       return res.status(413).json({
-        error: 'Uploaded file exceeded the allowed size and was deleted.',
+        success: false,
+        error: 'Uploaded file exceeded the allowed size. Object deleted.',
         maxBytes: mediaType.maxBytes,
       });
     }
 
-    // Return verified upload information
-  return res.status(200).json({
-  success: true,
-  key,
-  contentType,
-  sizeBytes,
-  publicUrl: getPublicMediaUrl(key),
-});
+    // --------------------------------------------------------
+    // 9. Generate public delivery URL
+    // --------------------------------------------------------
+    const publicUrl = getPublicMediaUrl(cleanKey);
+
+    if (
+      typeof publicUrl !== 'string' ||
+      !publicUrl.trim()
+    ) {
+      console.error(
+        '[VOWCE R2] Public image delivery is not configured.',
+        {
+          key: cleanKey,
+          folder,
+        }
+      );
+
+      return res.status(503).json({
+        success: false,
+        error:
+          'R2 upload verified successfully, but public media delivery is not configured. Check R2_PUBLIC_BASE_URL on Render.',
+        key: cleanKey,
+      });
+    }
+
+    // --------------------------------------------------------
+    // 10. Return verified upload information to Flutter
+    // --------------------------------------------------------
+    console.log(
+      '[VOWCE R2] Upload verification successful:',
+      {
+        uid,
+        folder,
+        key: cleanKey,
+        contentType,
+        sizeBytes,
+        publicUrl,
+      }
+    );
+
+    return res.status(200).json({
+      success: true,
+      key: cleanKey,
+      contentType,
+      sizeBytes,
+      publicUrl,
+    });
 
   } catch (err) {
     console.error(
-      '❌ /media/complete error:',
-      err
+      '❌ [VOWCE R2] /media/complete error:',
+      {
+        message: err.message,
+        name: err.name,
+        statusCode: err.$metadata?.httpStatusCode,
+      }
     );
 
     return res.status(500).json({
+      success: false,
       error: 'Could not verify uploaded media.',
     });
   }
 });
+
 
 // ============================================================
 // DELETE PROFILE IMAGE FROM R2
