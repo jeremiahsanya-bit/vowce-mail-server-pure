@@ -1482,6 +1482,102 @@ app.post('/media/complete', async (req, res) => {
     });
   }
 });
+
+// ============================================================
+// DELETE PROFILE IMAGE FROM R2
+// POST /media/profile-delete
+// Only the authenticated user's own profile image can be deleted.
+// ============================================================
+
+app.post('/media/profile-delete', async (req, res) => {
+  try {
+    if (!requireR2(res)) return;
+
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded || !decoded.uid) return;
+
+    const uid = decoded.uid;
+    const key = req.body?.key;
+
+    // Only allow: authenticatedUid/profiles/filename
+    if (
+      typeof key !== 'string' ||
+      !key.trim() ||
+      !isValidMediaKeyForUser(key.trim(), uid)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid profile image key.',
+      });
+    }
+
+    const cleanKey = key.trim();
+    const parts = cleanKey.split('/');
+
+    if (parts[1] !== 'profiles') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only profile images can be deleted here.',
+      });
+    }
+
+    // Verify the actual object belongs to this user.
+    let head;
+
+    try {
+      head = await r2Client.send(
+        new HeadObjectCommand({
+          Bucket: r2BucketName,
+          Key: cleanKey,
+        })
+      );
+    } catch (err) {
+      if (
+        err.name === 'NotFound' ||
+        err.$metadata?.httpStatusCode === 404
+      ) {
+        return res.status(404).json({
+          success: false,
+          error: 'Profile image was not found in R2.',
+        });
+      }
+
+      throw err;
+    }
+
+    const metadata = head.Metadata || {};
+
+    if (
+      metadata.owneruid !== uid ||
+      metadata.folder !== 'profiles'
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Profile image ownership verification failed.',
+      });
+    }
+
+    await r2Client.send(
+      new DeleteObjectCommand({
+        Bucket: r2BucketName,
+        Key: cleanKey,
+      })
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: 'Profile image deleted successfully.',
+      key: cleanKey,
+    });
+  } catch (error) {
+    console.error('[PROFILE IMAGE DELETE ERROR]', error);
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to delete profile image.',
+    });
+  }
+});
    
 
 // ============================================================
