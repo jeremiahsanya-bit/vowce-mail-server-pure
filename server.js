@@ -727,6 +727,7 @@ app.post('/generate-codes', async (req, res) => {
 const R2_ALLOWED_FOLDERS = new Set([
   'moments',
   'profiles',
+  'gallery',
   'chat',
   'products',
   'business',
@@ -759,6 +760,16 @@ const R2_MEDIA_TYPES = {
   'audio/aac': { extension: 'aac', maxBytes: 50 * MIB },
 
   'application/pdf': { extension: 'pdf', maxBytes: 25 * MIB },
+
+    // Audio formats accepted by the Vowce private gallery
+  'audio/mpeg': { extension: 'mp3', maxBytes: 50 * MIB },
+  'audio/mp4': { extension: 'm4a', maxBytes: 50 * MIB },
+  'audio/aac': { extension: 'aac', maxBytes: 50 * MIB },
+  'audio/wav': { extension: 'wav', maxBytes: 50 * MIB },
+  'audio/ogg': { extension: 'ogg', maxBytes: 50 * MIB },
+  'audio/flac': { extension: 'flac', maxBytes: 50 * MIB },
+  'audio/amr': { extension: 'amr', maxBytes: 50 * MIB },
+  'audio/x-ms-wma': { extension: 'wma', maxBytes: 50 * MIB },
 };
 
 // R2 environment configuration
@@ -1732,6 +1743,163 @@ app.post('/media/profile-view', async (req, res) => {
   }
 });
 
+
+// ============================================================
+// PRIVATE R2 GALLERY MEDIA VIEW
+// POST /media/gallery-view
+// Authenticated users can view verified gallery media.
+// Supports images, videos and audio.
+// ============================================================
+
+app.post('/media/gallery-view', async (req, res) => {
+  try {
+    // 1. Confirm R2 is configured.
+    if (!requireR2(res)) return;
+
+    // 2. Authenticate the viewer.
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded || !decoded.uid) return;
+
+    // 3. Read and validate the supplied R2 key.
+    const key = req.body?.key;
+
+    if (
+      typeof key !== 'string' ||
+      !key.trim() ||
+      key.length > 1024
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid gallery media key.',
+      });
+    }
+
+    const cleanKey = key.trim();
+    const parts = cleanKey.split('/');
+
+    // A gallery key must be exactly:
+    // ownerUid/gallery/fileName
+    if (
+      parts.length !== 3 ||
+      !parts[0] ||
+      parts[1] !== 'gallery' ||
+      !parts[2] ||
+      parts.some(part =>
+        part.includes('..') ||
+        part.includes('\\') ||
+        part.includes('\0')
+      ) ||
+      cleanKey.includes('?') ||
+      cleanKey.includes('#')
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid gallery media key.',
+      });
+    }
+
+    const ownerUid = parts[0];
+
+    // 4. Verify that the object exists in R2.
+    let head;
+
+    try {
+      head = await r2Client.send(
+        new HeadObjectCommand({
+          Bucket: r2BucketName,
+          Key: cleanKey,
+        })
+      );
+    } catch (err) {
+      if (
+        err.name === 'NotFound' ||
+        err.name === 'NoSuchKey' ||
+        err.$metadata?.httpStatusCode === 404
+      ) {
+        return res.status(404).json({
+          success: false,
+          error: 'Gallery media not found.',
+        });
+      }
+
+      throw err;
+    }
+
+    // 5. Verify ownership metadata and media type.
+    const metadata = head.Metadata || {};
+    const contentType = String(head.ContentType || '')
+      .toLowerCase()
+      .split(';')[0]
+      .trim();
+
+    const sizeBytes = Number(head.ContentLength);
+
+    const isImage = contentType.startsWith('image/');
+    const isVideo = contentType.startsWith('video/');
+    const isAudio = contentType.startsWith('audio/');
+
+    // Only accept supported gallery media.
+    if (
+      metadata.owneruid !== ownerUid ||
+      metadata.folder !== 'gallery' ||
+      (!isImage && !isVideo && !isAudio) ||
+      !Number.isFinite(sizeBytes) ||
+      sizeBytes <= 0
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Gallery media verification failed.',
+      });
+    }
+
+    // 6. Generate a temporary private viewing URL.
+    const expiresIn = 300;
+
+    const viewUrl = await getSignedUrl(
+      r2Client,
+      new GetObjectCommand({
+        Bucket: r2BucketName,
+        Key: cleanKey,
+        ResponseContentType: contentType,
+      }),
+      {
+        expiresIn,
+      }
+    );
+
+    // 7. Determine the media category.
+    const mediaType = isVideo
+      ? 'video'
+      : isAudio
+        ? 'audio'
+        : 'photo';
+
+    // 8. Return the verified media information.
+    return res.status(200).json({
+      success: true,
+      key: cleanKey,
+      viewUrl,
+      contentType,
+      sizeBytes,
+      mediaType,
+      expiresIn,
+    });
+
+  } catch (error) {
+    console.error('[GALLERY MEDIA VIEW ERROR]', {
+      message: error.message,
+      name: error.name,
+      statusCode: error.$metadata?.httpStatusCode,
+    });
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to generate gallery media viewing URL.',
+    });
+  }
+});
+
+
 // ============================================================
 // DELETE PROFILE IMAGE FROM R2
 // POST /media/profile-delete
@@ -1827,7 +1995,147 @@ app.post('/media/profile-delete', async (req, res) => {
     });
   }
 });
-   
+
+
+ 
+// ============================================================
+// DELETE PRIVATE PROFILE GALLERY MEDIA FROM R2
+// POST /media/gallery-delete
+// Only the authenticated user's own gallery media can be deleted.
+// Supports photos, videos and audio.
+// ============================================================
+
+app.post('/media/gallery-delete', async (req, res) => {
+  try {
+    // 1. Confirm R2 is configured.
+    if (!requireR2(res)) return;
+
+    // 2. Authenticate the user.
+    const decoded = await verifyFirebaseBearerToken(req, res);
+    if (!decoded || !decoded.uid) return;
+
+    const uid = decoded.uid;
+
+    // 3. Validate the supplied R2 key.
+    const key = req.body?.key;
+
+    if (
+      typeof key !== 'string' ||
+      !key.trim() ||
+      key.length > 1024
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid gallery media key.',
+      });
+    }
+
+    const cleanKey = key.trim();
+    const parts = cleanKey.split('/');
+
+    // Expected structure:
+    // ownerUid/gallery/fileName
+    if (
+      parts.length !== 3 ||
+      parts[0] !== uid ||
+      parts[1] !== 'gallery' ||
+      !parts[2] ||
+      parts.some(part =>
+        part.includes('..') ||
+        part.includes('\\') ||
+        part.includes('\0')
+      ) ||
+      cleanKey.includes('?') ||
+      cleanKey.includes('#') ||
+      !isValidMediaKeyForUser(cleanKey, uid)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid gallery media key.',
+      });
+    }
+
+    // 4. Verify that the actual R2 object exists.
+    let head;
+
+    try {
+      head = await r2Client.send(
+        new HeadObjectCommand({
+          Bucket: r2BucketName,
+          Key: cleanKey,
+        })
+      );
+    } catch (err) {
+      if (
+        err.name === 'NotFound' ||
+        err.name === 'NoSuchKey' ||
+        err.$metadata?.httpStatusCode === 404
+      ) {
+        return res.status(404).json({
+          success: false,
+          error: 'Gallery media was not found in R2.',
+        });
+      }
+
+      throw err;
+    }
+
+    // 5. Verify ownership metadata and media type.
+    const metadata = head.Metadata || {};
+
+    const contentType = String(head.ContentType || '')
+      .toLowerCase()
+      .split(';')[0]
+      .trim();
+
+    const isImage = contentType.startsWith('image/');
+    const isVideo = contentType.startsWith('video/');
+    const isAudio = contentType.startsWith('audio/');
+
+    if (
+      metadata.owneruid !== uid ||
+      metadata.folder !== 'gallery' ||
+      (!isImage && !isVideo && !isAudio)
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Gallery media ownership verification failed.',
+      });
+    }
+
+    // 6. Delete the verified R2 object.
+    await r2Client.send(
+      new DeleteObjectCommand({
+        Bucket: r2BucketName,
+        Key: cleanKey,
+      })
+    );
+
+    // 7. Return successful deletion response.
+    return res.status(200).json({
+      success: true,
+      message: 'Gallery media deleted successfully.',
+      key: cleanKey,
+      mediaType: isVideo
+        ? 'video'
+        : isAudio
+          ? 'audio'
+          : 'photo',
+    });
+
+  } catch (error) {
+    console.error('[GALLERY MEDIA DELETE ERROR]', {
+      message: error.message,
+      name: error.name,
+      statusCode: error.$metadata?.httpStatusCode,
+    });
+
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to delete gallery media.',
+    });
+  }
+});
 
 // ============================================================
 // 7C. R2 MULTIPART UPLOADS FOR LARGE MEDIA
